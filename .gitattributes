@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Maya ASCII scenes (.ma) are misdetected as Mathematica; keep them out of language stats
+*.ma linguist-detectable=false
