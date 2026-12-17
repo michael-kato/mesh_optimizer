@@ -3,12 +3,12 @@ import math
 import maya.api.OpenMaya as om2
 import pymel.core as pm
 from collections.abc import Iterable
-
+from collections import defaultdict
 
 class MeshOptimizer(object):
     def __init__(self):
-        self.deletableEdges = []
-        self.smoothableHardEdges = []
+        self.deletableEdges = defaultdict(set)
+        self.smoothableHardEdges = {}
         self.mergeVerts = False
         self.angleTolerance = 0.001
         self.mergeDistance = 0.01
@@ -21,12 +21,6 @@ class MeshOptimizer(object):
             if k == deleteMe:
                 components.remove(i)
         return components
-
-    def indexToString(self, dagPath, index, componentType):
-        """
-        Helper to convert API component indicies to strings that Python and MEL understand
-        """
-        return "%s.%s[%d]" % (dagPath, componentType, index)
 
     def getVertPositions(self, dagPath):
         mesh = om2.MFnMesh(dagPath)
@@ -73,14 +67,6 @@ class MeshOptimizer(object):
                 return False
 
         return True
-
-    def checkUVBorders(self, edge):
-            numUVs = pm.ls(pm.polyListComponentConversion(edge, fromEdge=True, toUV=True), fl=True)
-            if len(numUVs) < 3:
-                return True
-            else:  
-                print("Fail UV check")
-                return False
             
     # ideally merges verts around the boolean cuts but what if we don't have boolean history?
     def mergeNearbyVerts(self, dagPath, boolVertPositions):
@@ -90,12 +76,15 @@ class MeshOptimizer(object):
         mergeVerts = set(verts).difference(set(boolVertPositions))
         print("MERGE", mergeVerts)
 
+
     """
     TODO: Warn user if mesh is skinned or using vertex colors, this is not explicitly supported. 
     """
 
     def findBadEdges(self):
-        dags = self.getDagPaths()
+        result = om2.MSelectionList()
+        count = 0
+        dags = self.getShapeNodes()
         for dag in dags:
             mesh = om2.MFnMesh(dag)
             edgeIter = om2.MItMeshEdge(dag)
@@ -125,15 +114,20 @@ class MeshOptimizer(object):
                         candidates.discard(edgeId)
                         changed = True
 
+            borderEdges = mesh.getUVBorderEdges()
             for edgeId in sorted(candidates):
-                edgeStr = self.indexToString(dag.fullPathName(), edgeId, "e")
-                if edgeStr not in self.deletableEdges:
-                    if self.checkUVBorders(edgeStr):
-                        self.deletableEdges.append(edgeStr)
+                if edgeId not in self.deletableEdges[mesh]:
+                    if edgeId in borderEdges:
+                        self.deletableEdges[mesh].add(edgeId)
+                        component_fn = om2.MFnSingleIndexedComponent()
+                        component = component_fn.create(om2.MFn.kMeshEdgeComponent)
+                        component_fn.addElement(edgeId)
+                        result.add((dag, component))
+                        count += 1
 
         if self.deletableEdges:
-            print(f"Found {len(self.deletableEdges)} redundant edges.")
-            pm.select(self.deletableEdges, replace=True)
+            om2.MGlobal.setActiveSelectionList(result, om2.MGlobal.kReplaceList)
+            om2.MGlobal.displayInfo(f"Found {count} redundant edges.")
         else:
             print(f"Found no redundant edges.")
 
@@ -150,11 +144,12 @@ class MeshOptimizer(object):
     def findBrokenTangents(self):
         """Select hard edges with matching normals on both ends."""
         result = om2.MSelectionList()
-        dags = self.getDagPaths()
-        for dag in dags:
+        count = 0
+        shapeNodes = self.getShapeNodes()
+        for dag in shapeNodes:
             mesh = om2.MFnMesh(dag)
             edgeIter = om2.MItMeshEdge(dag)
-            edgeIds = []
+            edgeIds = om2.MIntArray()
 
             while not edgeIter.isDone():
                 if not edgeIter.onBoundary() and not edgeIter.isSmooth:
@@ -183,26 +178,25 @@ class MeshOptimizer(object):
                 component_fn.addElements(edgeIds)
                 result.add((dag, component))
 
-                self.smoothableHardEdges.extend("{}.e[{}]".format(dag.fullPathName(), edgeId) for edgeId in edgeIds)
+                self.smoothableHardEdges[mesh] = edgeIds
+                count += len(edgeIds)
 
         om2.MGlobal.setActiveSelectionList(result, om2.MGlobal.kReplaceList)
-        om2.MGlobal.displayInfo("Found {} hard edges with matching normals.".format(len(self.smoothableHardEdges)))
+        om2.MGlobal.displayInfo(f"Found {count} hard edges with matching normals.")
 
     def smoothHardEdges(self):
         pm.undoInfo(openChunk=True)
 
-        sel = pm.selected()
-        if sel:
-            for s in sel:
-                pm.select(s, replace=True)
-                pm.polySoftEdge(angle=180)
-                
-        pm.select(clear=True)
+        for mfn_mesh, edges in self.smoothableHardEdges.items():
+            mfn_mesh.setEdgeSmoothings(edges, (True for e in edges))
+            mfn_mesh.cleanupEdgeSmoothing()
+            mfn_mesh.updateSurface()
+
         pm.undoInfo(closeChunk=True)
 
     def triangulate(self):
         print("Triangulating")
-        for dag in self.getDagPaths():
+        for dag in self.getShapeNodes():
             # Each split changes topology, so the iterator has to be rebuilt.
             # Loop until a full pass finds no more n-gons to cut.
             guard = 0
@@ -260,17 +254,21 @@ class MeshOptimizer(object):
         c = points[(i + 2) % numPoints]
         return (((b - a) ^ (c - b)) * normal) > 0
 
-    def getDagPaths(self):
-        dags = []
+    def getShapeNodes(self):
+        shapeNodes = {}
         selection = om2.MGlobal.getActiveSelectionList()
-        self.deletableEdges = []
 
         selIter = om2.MItSelectionList(selection)
         while not selIter.isDone():
-            dags.append(selIter.getDagPath())
+            dag = selIter.getDagPath().extendToShape()
+            uuid = om2.MFnDagNode(dag).uuid().asString()
+            # deduplicate instanced objects
+            if uuid not in shapeNodes:
+                shapeNodes[uuid] = dag
+            
             selIter.next()
 
-        return dags
+        return list(shapeNodes.values())
 
 
 class UI(MeshOptimizer):
@@ -307,7 +305,7 @@ class UI(MeshOptimizer):
                                         columnOffset3=[40,-40,0], annotation="Info text", visible=False)
 
         buttonHeight = 40
-        pm.rowLayout(numberOfColumns=2, ad1=True, ad2=True, generalSpacing=8)
+        pm.rowLayout(numberOfColumns=2, ad1=True, ad2=True)
         pm.columnLayout(rowSpacing=10, adjustableColumn=True)
         pm.button(l="Find Redundant Edges", h=35, c=lambda *args:self.findEdgesButton(), bgc=[0.6,0.8,0.6])
         pm.button(l="Delete Edges", h=35, c=lambda *args:self.deleteEdgesButton(), bgc=[0.6,0.8,0.6])
